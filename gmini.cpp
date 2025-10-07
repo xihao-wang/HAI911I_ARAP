@@ -30,6 +30,8 @@
 #include "src/LaplacianWeights.h"
 #include "extern/eigen3/Eigen/SVD"
 #include "extern/eigen3/Eigen/Geometry"
+#include <GL/glu.h>
+#include <queue>
 
 
 using namespace std;
@@ -50,6 +52,10 @@ static bool mouseZoomPressed = false;
 static int lastX=0, lastY=0, lastZoom=0;
 static unsigned int FPS = 0;
 static bool fullScreen = false;
+GLdouble g_modelview_cached[16];
+GLdouble g_projection_cached[16];
+GLint    g_viewport_cached[4];
+std::vector<float> g_lastGeoDist;
 
 enum ViewerState {
     ViewerState_NORMAL ,
@@ -430,23 +436,219 @@ void rotateActiveHandle( Vec3 const & rotationAxis , double angle ) {
 
 //// ------------------------------- BONUS -----------------------------------------/////
 
+int findNearestVertexToPoint(const Mesh& mesh, const Vec3& P) {
+    int best = -1; float best2 = std::numeric_limits<float>::infinity();
+    for (int v = 0; v < (int)mesh.V.size(); ++v) {
+        Vec3 d = mesh.V[v].p - P;
+        float d2 = d[0]*d[0] + d[1]*d[1] + d[2]*d[2];
+        if (d2 < best2) { best2 = d2; best = v; }
+    }
+    return best;
+}
+
+
+
+std::vector<float> geodesicDistancesWithinRadius(const Mesh& mesh,
+                                                 const LaplacianWeights& adj,
+                                                 int seed, float r)
+{
+    const float INF = std::numeric_limits<float>::infinity();
+    std::vector<float> dist(mesh.V.size(), INF);
+
+    using Node = std::pair<float,int>;
+    std::priority_queue<Node, std::vector<Node>, std::greater<Node>> pq;
+
+    dist[seed] = 0.f;
+    pq.emplace(0.f, seed);
+
+    const float R = r;  
+    while (!pq.empty()) {
+        auto [du, u] = pq.top(); pq.pop();
+        if (du != dist[u]) continue; 
+        if (du > R) break;  
+
+        for (auto it = adj.get_weight_of_adjacent_edges_it_begin(u);
+                  it != adj.get_weight_of_adjacent_edges_it_end(u); ++it) {
+            int v = (int)it->first;
+            Vec3 d = mesh.V[v].p - mesh.V[u].p;
+            float w = std::sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
+
+            float cand = du + w;
+            if (cand < dist[v] && cand <= R) {  
+                dist[v] = cand;
+                pq.emplace(cand, v);
+            }
+        }
+    }
+    return dist; 
+}
+
+Vec3 referenceNormalFromSeed(int seed) {
+    Vec3 N = mesh.V[seed].n;
+    double L = N.norm();
+    if (L > 1e-12) N /= L;
+    return N;
+}
+
+void filterSelectionByNormal(const Vec3& Nref, double cosThresh, bool tagToSet)
+{
+    for (unsigned int v = 0; v < mesh.V.size(); ++v) {
+        if (!verticesAreMarkedForCurrentHandle[v]) continue;  
+        Vec3 n = mesh.V[v].n;
+        double ln = n.norm();
+        if (ln < 1e-12) { verticesAreMarkedForCurrentHandle[v] = false; continue; }
+        n /= ln;
+
+        double dp = Vec3::dot(n, Nref);
+        if (dp < cosThresh) verticesAreMarkedForCurrentHandle[v] = false;
+    }
+}
+
+
+
+
+void screenToWorldRay(int sx, int sy, Vec3 &Pnear, Vec3 &Pfar) {
+    GLdouble nx, ny, nz, fx, fy, fz;
+    gluUnProject((GLdouble)sx, (GLdouble)sy, 0.0,
+                 g_modelview_cached, g_projection_cached, g_viewport_cached,
+                 &nx, &ny, &nz);
+    gluUnProject((GLdouble)sx, (GLdouble)sy, 1.0,
+                 g_modelview_cached, g_projection_cached, g_viewport_cached,
+                 &fx, &fy, &fz);
+    Pnear = Vec3((float)nx,(float)ny,(float)nz);
+    Pfar  = Vec3((float)fx,(float)fy,(float)fz);
+}
+
+
+
 void get3DPosFromMouseInput(int x, int y, float &posX, float &posY, float &posZ)
 {
+    // GLdouble modelview[16], projection[16];
+    // GLint viewport[4];
+    // glGetDoublev(GL_MODELVIEW_MATRIX,  modelview);
+    // glGetDoublev(GL_PROJECTION_MATRIX, projection);
+    // glGetIntegerv(GL_VIEWPORT,         viewport);
+    const GLdouble* modelview  = g_modelview_cached;
+    const GLdouble* projection = g_projection_cached;
+    const GLint*    viewport   = g_viewport_cached;
+
+    GLint winX = x;
+    GLint winY = viewport[3] - y - 1;
+
+    GLfloat winZ = 1.0f;
+    glReadPixels(winX, winY, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &winZ);
+
+    GLdouble objX, objY, objZ;
+    if (winZ < 0.999f) {
+        gluUnProject((GLdouble)winX, (GLdouble)winY, (GLdouble)winZ,
+                     modelview, projection, viewport,
+                     &objX, &objY, &objZ);
+        posX = (float)objX;
+        posY = (float)objY;
+        posZ = (float)objZ;
+    } else {
+        //  gluUnProject((GLdouble)winX, (GLdouble)winY, 0.0,
+        //              modelview, projection, viewport,
+        //              &objX, &objY, &objZ);
+        Vec3 Pn, Pf; screenToWorldRay(winX, winY, Pn, Pf);
+        Vec3 ray = Pf - Pn;
+
+        Vec3 C(0,0,0);
+        for (unsigned int i=0;i<mesh.V.size();++i) C += mesh.V[i].p;
+        if (!mesh.V.empty()) C *= (1.0f / (float)mesh.V.size());
+
+        Vec3 n( -(float)g_modelview_cached[2],
+        -(float)g_modelview_cached[6],
+        -(float)g_modelview_cached[10] );
+
+        float denom = Vec3::dot(n,ray);
+        float t;
+        if (fabs(denom) < 1e-8f) {
+            t = 0.5f;
+        } else {
+            t = Vec3::dot(n,C-Pn) / denom; 
+        }
+        Vec3 P = Pn + t * ray;
+
+        posX = P[0]; posY = P[1]; posZ = P[2];
+    }
+
+
 }
+
+
 
 void setTagForVerticesInSphere(bool tagToSet)
 {
     // check if vertices are inside the sphere
+    const Vec3 C = sphereSelectionTool.center;
+    const float r = sphereSelectionTool.radius;
+    printf("radius : %3f\n",r);
+    const float r2 = r * r;
+
+    for (unsigned int v = 0; v < mesh.V.size(); ++v) {
+        const Vec3& p = mesh.V[v].p;
+        const Vec3  d = p - C;
+        const float dist2 = d[0]*d[0] + d[1]*d[1] + d[2]*d[2];
+        if (dist2 <= r2) {
+            verticesAreMarkedForCurrentHandle[v] = tagToSet;
+        }
+    }
+}
+
+void setTagForVerticesInGeodesicBall(const Vec3& Pclick, float r, bool tagToSet)
+{
+    int seed = findNearestVertexToPoint(mesh, Pclick);
+    if (seed < 0) return;
+
+    g_lastGeoDist = geodesicDistancesWithinRadius(mesh, edgeAndVertexWeights, seed, r);
+
+    for (unsigned int v = 0; v < mesh.V.size(); ++v) {
+        if (g_lastGeoDist[v] < std::numeric_limits<float>::infinity()) {
+            verticesAreMarkedForCurrentHandle[v] = tagToSet;
+        }
+    }
+}
+
+void setTagForVerticesInGeodesicBall_NormalAware(const Vec3& Pclick, float r, bool tagToSet,
+                                                 double angleDeg = 25.0)  
+{
+    int seed = findNearestVertexToPoint(mesh, Pclick);
+    if (seed < 0) return;
+
+    g_lastGeoDist = geodesicDistancesWithinRadius(mesh, edgeAndVertexWeights, seed, r);
+    for (unsigned int v = 0; v < mesh.V.size(); ++v) {
+        if (g_lastGeoDist[v] < std::numeric_limits<float>::infinity())
+            verticesAreMarkedForCurrentHandle[v] = tagToSet;
+    }
+
+    // Vec3 Nref = referenceNormalFromSeed(seed);
+    Vec3 Nref = referenceNormalFromSeed(seed); 
+
+    double cosThresh = std::cos(angleDeg * M_PI / 180.0);
+
+    filterSelectionByNormal(Nref, cosThresh, tagToSet);
 }
 
 void updateSphereRadiusWithScroll(int button)
 {
-    if(button == 3) //scroll up
-    {
+    const float step = 0.02f; 
+    const float minR = 0.001f;  
+
+    if(button == 3) {           // scroll up 
+        selectionRadius += step;
+        sphereSelectionTool.radius = selectionRadius;
     }
-    else if(button == 4) //scroll down
-    {
-        
+    else if(button == 4) {      // scroll down 
+        selectionRadius = std::max(minR, selectionRadius - step);
+        sphereSelectionTool.radius = selectionRadius;
+    }
+
+    if (viewerState == ViewerState_EDITINGHANDLE && sphereSelectionTool.isActive) {
+        // setTagForVerticesInSphere(sphereSelectionTool.isAdding);
+        // setTagForVerticesInGeodesicBall(sphereSelectionTool.center, selectionRadius, sphereSelectionTool.isAdding);
+        setTagForVerticesInGeodesicBall_NormalAware(sphereSelectionTool.center, selectionRadius,
+                                            sphereSelectionTool.isAdding, /*angleDeg=*/25.0);
     }
 
 }
@@ -523,7 +725,11 @@ void addVerticesToCurrentHandle() {
         return;
 
     if(selectionToolState == SelectionTool_Rectangle) setTagForVerticesInRectangle( rectangleSelectionTool.isAdding );
-    else if(selectionToolState == SelectionTool_Sphere) setTagForVerticesInSphere( sphereSelectionTool.isAdding);
+    else if(selectionToolState == SelectionTool_Sphere) 
+        // setTagForVerticesInSphere( sphereSelectionTool.isAdding);
+        // setTagForVerticesInGeodesicBall(sphereSelectionTool.center, selectionRadius, sphereSelectionTool.isAdding);
+        setTagForVerticesInGeodesicBall_NormalAware(sphereSelectionTool.center, selectionRadius,
+                                            sphereSelectionTool.isAdding, /*angleDeg=*/25.0);
 }
 
 void finalizeEditingOfCurrentHandle() {
@@ -706,6 +912,19 @@ void drawSphere(float x,float y,float z,float radius,int slices,int stacks)
     glEnd();
 }
 
+void paintGeodesicDistanceForDebug(float r) {
+    if (g_lastGeoDist.empty()) return;
+    for (unsigned int v=0; v<mesh.V.size(); ++v) {
+        if (g_lastGeoDist[v] < std::numeric_limits<float>::infinity()) {
+            float t = std::min(1.f, g_lastGeoDist[v] / r);
+            float rr, gg, bb; calc_RGB(1.f - t, 0.f, 1.f, rr, gg, bb);
+            glColor3f(rr, gg, bb);
+            Vec3 const& p = mesh.V[v].p;
+            drawSphere(p[0], p[1], p[2], spheresSize, 10, 10);
+        }
+    }
+}
+
 void drawHandles() {
     glEnable(GL_LIGHTING);
     glColor3f(0.2,0.2,0.2);
@@ -741,13 +960,21 @@ void draw () {
     glColor3f(0.4,0.4,0.8);
     mesh.draw();
     drawHandles();
+    
+    if (selectionToolState == SelectionTool_Sphere && sphereSelectionTool.isActive) {
+        paintGeodesicDistanceForDebug(selectionRadius);
+    }
     rectangleSelectionTool.draw();
+    sphereSelectionTool.draw(); 
 }
 
 void display () {
     glLoadIdentity ();
     glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     camera.apply ();
+    glGetDoublev(GL_MODELVIEW_MATRIX,  g_modelview_cached);
+    glGetDoublev(GL_PROJECTION_MATRIX, g_projection_cached);
+    glGetIntegerv(GL_VIEWPORT,         g_viewport_cached);
     draw ();
     glFlush ();
     glutSwapBuffers ();
@@ -958,6 +1185,8 @@ void mouse (int button, int state, int x, int y) {
                         sphereSelectionTool.initSphere(pos, selectionRadius);
                         sphereSelectionTool.isAdding = false;
                         sphereSelectionTool.isActive = true;
+
+                        setTagForVerticesInGeodesicBall(pos, selectionRadius, sphereSelectionTool.isAdding);
                     }
                 }
             }
